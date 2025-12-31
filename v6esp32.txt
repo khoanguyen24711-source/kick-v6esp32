@@ -1,0 +1,173 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRsend.h>
+#include <IRrecv.h>
+#include <WiFi.h>
+#include <vector>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+
+// --- ピン設定 ---
+const uint16_t kSendPin = 25;
+const uint16_t kRecvPin = 32;
+IRsend irsend(kSendPin);
+IRrecv irrecv(kRecvPin);
+
+// --- データ構造 ---
+struct IRData {
+  String name; 
+  uint64_t kick; 
+  uint64_t pwr; 
+  uint64_t vUp; 
+  uint64_t vDown; 
+  uint16_t bits; 
+  decode_type_t type;
+};
+std::vector<IRData> irList;
+
+// --- 状態管理 ---
+int currentTab = 0; 
+int selectedMaker = -1;
+int scrollY = 0;
+String broMessage = "V27 ULTIMATE READY";
+bool jamMode = false;
+
+// --- 液晶設定 (27番ピン：バックライト) ---
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); } 
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true; c.x_min = 0; c.x_max = 319; c.y_min = 0; c.y_max = 479; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+
+// --- BLE設定 ---
+BLECharacteristic *pCharacteristic;
+bool deviceConnected = false;
+class MyServerCallbacks: public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer) { deviceConnected = true; };
+    void onDisconnect(BLEServer* pServer) { deviceConnected = false; }
+};
+
+class MyCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() >= 2) {
+            int index = (int)value[0];
+            int cmdType = (int)value[1];
+            if (index >= 0 && index < (int)irList.size()) {
+                IRData &m = irList[index];
+                uint64_t code = (cmdType == 0) ? m.kick : (cmdType == 1) ? m.pwr : (cmdType == 2) ? m.vUp : m.vDown;
+                if (code != 0) { irsend.send(m.type, code, m.bits); irrecv.enableIRIn(); }
+            }
+        }
+    }
+};
+
+void drawUI() {
+  lcd.startWrite(); lcd.fillScreen(TFT_BLACK);
+  lcd.drawFastHLine(0, 40, 320, TFT_RED);
+  if (currentTab == 0) {
+    lcd.drawCenterString("V27 FUSION PRO [ULTIMATE]", 160, 10);
+    lcd.drawString("SCANNING...", 20, 100);
+    lcd.drawRect(210, 220, 100, 60, TFT_WHITE); lcd.drawCenterString("MENU", 260, 245);
+    if(jamMode) lcd.fillRect(20, 220, 150, 60, TFT_RED);
+    else lcd.drawRect(20, 220, 150, 60, TFT_WHITE);
+    lcd.drawCenterString(jamMode ? "JAMMING ON" : "JAMMER OFF", 95, 245);
+  } else if (currentTab == 1) {
+    lcd.drawCenterString("[ TARGET SELECT ]", 160, 10);
+    for (int i = 0; i < (int)irList.size(); i++) {
+      int itemY = 50 + (i * 50) + scrollY;
+      if (itemY > 40 && itemY < 400) {
+        lcd.drawRect(20, itemY, 280, 40, TFT_WHITE); lcd.drawString(irList[i].name, 35, itemY + 12);
+      }
+    }
+  } else if (currentTab == 2) {
+    IRData &m = irList[selectedMaker]; lcd.drawCenterString(m.name, 160, 10);
+    lcd.fillRect(20, 60, 280, 70, TFT_RED); lcd.drawCenterString("BLOBMAN KICK / DISCRETE", 160, 85);
+    lcd.drawRect(20, 150, 130, 60, TFT_BLUE); lcd.drawCenterString("VOL+ / HDMI", 85, 172);
+    lcd.drawRect(170, 150, 130, 60, TFT_BLUE); lcd.drawCenterString("VOL- / EXIT", 235, 172);
+    lcd.drawRect(20, 230, 280, 60, TFT_YELLOW); lcd.drawCenterString("POWER / SERVICE", 160, 252);
+  }
+  lcd.fillRect(0, 410, 320, 70, TFT_BLACK); lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+  if (currentTab != 0) { lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435); }
+  lcd.drawString("bro: " + broMessage, 10, 455); lcd.endWrite();
+}
+
+void setup() {
+  irsend.begin(); irrecv.enableIRIn(); WiFi.mode(WIFI_STA);
+  // --- GitHub 抽出：究極のデータベース統合 ---
+  // TV基本
+  irList.push_back({"SONY_TV", 0xA90, 0xA80, 0x490, 0xC90, 12, SONY});
+  irList.push_back({"LG_TV", 0x20DF10EF, 0x20DF10EF, 0x20DF40BF, 0x20DFC03F, 32, NEC});
+  // 独立電源オフ（抹殺用）
+  irList.push_back({"SONY_DISC_OFF", 0xA90, 0xA90, 0x0, 0x0, 12, SONY});
+  irList.push_back({"LG_DISC_OFF", 0x20DFA35C, 0x20DFA35C, 0x0, 0x0, 32, NEC});
+  // HDMIダイレクト / チャンネル制圧
+  irList.push_back({"SONY_HDMI1", 0x2190, 0x2190, 0x0, 0x0, 12, SONY});
+  irList.push_back({"LG_HDMI1", 0x20DF738C, 0x20DF738C, 0x0, 0x0, 32, NEC});
+  // サービス / 工場モード
+  irList.push_back({"LG_FACTORY", 0xFB, 0xFB, 0x0, 0x0, 32, NEC});
+  irList.push_back({"SAMSUNG_FACT", 0x07071F1F, 0x07071F1F, 0x0, 0x0, 32, SAMSUNG});
+  // 業務用：プロジェクター / サイネージ
+  irList.push_back({"EPSON_PROJ", 0x414404FB, 0x414404FB, 0x0, 0x0, 32, NEC});
+  irList.push_back({"SIGNAGE_LG", 0x20DFF10E, 0x20DFF10E, 0x0, 0x0, 32, NEC});
+  // スパム・ジャミング
+  irList.push_back({"JAM_NEC", 0xFFFFFFFF, 0xFFFFFFFF, 0x0, 0x0, 32, NEC});
+  irList.push_back({"SYSTEM_HALT", 0xAAAAAAAA, 0x55555555, 0x0, 0x0, 32, UNKNOWN});
+
+  lcd.init(); lcd.setRotation(0);
+  BLEDevice::init("V27_ULTIMATE_BT");
+  BLEServer *pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+  BLEService *pService = pServer->createService("4fafc201-1fb5-459e-8fcc-c5c9c331914b");
+  pCharacteristic = pService->createCharacteristic("beb5483e-36e1-4688-b7f5-ea07361b26a8", BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+  pCharacteristic->addDescriptor(new BLE2902());
+  pCharacteristic->setCallbacks(new MyCallbacks());
+  pService->start();
+  pServer->getAdvertising()->start();
+  drawUI();
+}
+
+void loop() {
+  if (jamMode) { irsend.sendNEC(0xFFFFFFFF, 32); delay(15); } // 超高速ジャミング
+
+  decode_results res;
+  if (irrecv.decode(&res)) {
+    uint64_t val = res.value;
+    broMessage = "SCAN: " + String((uint32_t)val, HEX);
+    if (deviceConnected) {
+      String msg = "SCAN_RESULT:" + String((uint32_t)val, HEX);
+      pCharacteristic->setValue(msg.c_str()); pCharacteristic->notify();
+    }
+    drawUI(); irrecv.resume();
+  }
+
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab != 0 && tx >= 210 && tx <= 310 && ty >= 420 && ty <= 470) { currentTab = 0; scrollY = 0; drawUI(); delay(300); return; }
+    if (currentTab == 0) {
+      if (tx >= 20 && tx <= 170 && ty >= 220 && ty <= 280) { jamMode = !jamMode; drawUI(); delay(300); }
+      else if (tx >= 210 && tx <= 310 && ty >= 220 && ty <= 280) { currentTab = 1; drawUI(); delay(300); }
+    } else if (currentTab == 1) {
+      for (int i = 0; i < (int)irList.size(); i++) {
+        int itemY = 50 + (i * 50) + scrollY;
+        if (tx >= 20 && tx <= 300 && ty >= itemY && ty <= itemY + 40) { selectedMaker = i; currentTab = 2; drawUI(); delay(300); return; }
+      }
+    } else if (currentTab == 2) {
+       IRData &m = irList[selectedMaker];
+       if (tx >= 20 && tx <= 300 && ty >= 60 && ty <= 130) { irsend.send(m.type, m.kick, m.bits); broMessage = "KICK/DISC SEND"; }
+       else if (tx >= 20 && tx <= 150 && ty >= 150 && ty <= 210) { irsend.send(m.type, m.vUp, m.bits); broMessage = "V+/HDMI SEND"; }
+       else if (tx >= 170 && tx <= 300 && ty >= 150 && ty <= 210) { irsend.send(m.type, m.vDown, m.bits); broMessage = "V-/EXIT SEND"; }
+       else if (tx >= 20 && tx <= 300 && ty >= 230 && ty <= 290) { irsend.send(m.type, m.pwr, m.bits); broMessage = "PWR/SERV SEND"; }
+       drawUI(); delay(200);
+    }
+  }
+}
